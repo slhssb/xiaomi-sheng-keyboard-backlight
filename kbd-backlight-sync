@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Xiaomi keyboard backlight: screen-brightness sync + fold-state off.
+
+- Screen: watches org.gnome.SettingsDaemon.Power.Screen.Brightness (session bus)
+- Fold: watches xiaomi-sheng-keyboard-helper-angle journal lines
+  ("hinge angle N (state): keyboard input ...")
+  folded (closed/front-folded/back-folded/back) -> backlight 0
+  working/working-low -> backlight follows screen mapping
+
+Config: /etc/kbd-backlight-sync.conf  MODE=inverse|follow, MIN, MAX
+Run as root (system service); needs DBUS_SESSION_BUS_ADDRESS of the user session.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+try:
+    from gi.repository import GLib, Gio
+except ImportError:
+    print("python3-gi required", file=sys.stderr)
+    sys.exit(1)
+
+POWER_DEST = "org.gnome.SettingsDaemon.Power"
+POWER_PATH = "/org/gnome/SettingsDaemon/Power"
+SCREEN_IFACE = "org.gnome.SettingsDaemon.Power.Screen"
+KBD_CMD = "/usr/local/sbin/kbd-backlight"
+HELPER_UNIT = "xiaomi-sheng-keyboard-helper-angle"
+ANGLE_RE = re.compile(r"hinge angle (\d+) \(([a-z-]+)\)")
+FOLDED_STATES = {"closed", "front-folded", "back-folded", "back"}
+
+MODE = "inverse"
+MIN = 0
+MAX = 100
+state = {"screen": None, "folded": False, "last_kbd": None,
+          "last_apply": 0.0, "prev_folded": False}
+
+
+def load_config():
+    global MODE, MIN, MAX
+    try:
+        with open("/etc/kbd-backlight-sync.conf") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("MODE="):
+                    MODE = line.split("=", 1)[1].strip()
+                elif line.startswith("MIN="):
+                    MIN = max(0, min(100, int(line.split("=", 1)[1])))
+                elif line.startswith("MAX="):
+                    MAX = max(0, min(100, int(line.split("=", 1)[1])))
+    except OSError:
+        pass
+
+
+def map_brightness(screen):
+    screen = max(0, min(100, screen))
+    span = MAX - MIN
+    if MODE == "follow":
+        return round(MIN + span * screen / 100)
+    return round(MAX - span * screen / 100)
+
+
+def apply(kbd_value):
+    try:
+        if os.geteuid() != 0:
+            subprocess.run(["sudo", KBD_CMD, str(kbd_value)], capture_output=True)
+        else:
+            subprocess.run([KBD_CMD, str(kbd_value)], capture_output=True)
+    except OSError:
+        pass
+
+
+def recompute():
+    folded = state["folded"]
+    if folded:
+        target = 0
+    elif state["screen"] is not None:
+        target = map_brightness(state["screen"])
+    else:
+        return
+    now = time.monotonic()
+    last = state["last_kbd"]
+    # debounce: fold changes apply instantly; screen-driven changes apply
+    # only on >=5 steps or after 2s (kills ambient-sensor flicker)
+    if target == last and folded == state["prev_folded"]:
+        return
+    if not folded and last is not None and abs(target - last) < 5             and now - state["last_apply"] < 2.0:
+        return
+    state["last_kbd"] = target
+    state["last_apply"] = now
+    state["prev_folded"] = folded
+    apply(target)
+    print(f"folded={folded} screen={state['screen']} -> kbd={target}", flush=True)
+
+
+def on_props_changed(_conn, _sender, _path, _iface, _signal, params, _user_data=None):
+    iface, changed, _inv = params
+    if str(iface) == SCREEN_IFACE and "Brightness" in changed:
+        v = changed["Brightness"]
+        while hasattr(v, "unpack"):
+            v = v.unpack()
+        state["screen"] = int(v)
+        recompute()
+
+
+def get_screen(bus):
+    try:
+        res = bus.call_sync(
+            POWER_DEST, POWER_PATH, "org.freedesktop.DBus.Properties", "Get",
+            GLib.Variant("(ss)", (SCREEN_IFACE, "Brightness")), None,
+            Gio.DBusCallFlags.NONE, 5000, None)
+        val = res.unpack()
+        while isinstance(val, (tuple, list)) and len(val) == 1:
+            val = val[0]
+        while hasattr(val, "unpack"):
+            val = val.unpack()
+        return int(val)
+    except Exception as e:
+        print(f"screen get failed: {e}", flush=True)
+        return None
+
+
+def read_last_fold_state():
+    try:
+        out = subprocess.run(
+            ["sudo", "journalctl", "-u", HELPER_UNIT, "-n", "5", "--no-pager"],
+            capture_output=True, text=True).stdout
+        for line in reversed(out.splitlines()):
+            m = ANGLE_RE.search(line)
+            if m:
+                return m.group(2) in FOLDED_STATES
+    except OSError:
+        pass
+    return None
+
+
+def follow_journal():
+    proc = subprocess.Popen(
+        ["sudo", "journalctl", "-u", HELPER_UNIT, "-f", "-o", "json", "--no-pager"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            proc.wait()
+            time.sleep(2)
+            return  # caller restarts
+        try:
+            msg = json.loads(line).get("MESSAGE", "")
+        except (ValueError, AttributeError):
+            continue
+        m = ANGLE_RE.search(msg)
+        if m:
+            folded = m.group(2) in FOLDED_STATES
+            if folded != state["folded"]:
+                state["folded"] = folded
+                print(f"fold state: {m.group(2)} (folded={folded})", flush=True)
+                recompute()
+
+
+def main():
+    load_config()
+    bus = None
+    while bus is None:
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except Exception:
+            print("session bus not ready, retrying...", flush=True)
+            time.sleep(5)
+    bus.signal_subscribe(
+        POWER_DEST, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        POWER_PATH, None, Gio.DBusSignalFlags.NONE, on_props_changed, None)
+    state["screen"] = get_screen(bus)
+    folded = read_last_fold_state()
+    if folded is not None:
+        state["folded"] = folded
+    recompute()
+    print(f"kbd-backlight-sync started: screen={state['screen']} "
+          f"folded={state['folded']} mode={MODE}", flush=True)
+
+    threading.Thread(target=follow_journal, daemon=True).start()
+    loop = GLib.MainLoop()
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

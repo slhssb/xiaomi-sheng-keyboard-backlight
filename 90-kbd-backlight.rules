@@ -1,0 +1,2 @@
+# Xiaomi Pad 6S Pro official keyboard: re-apply backlight on (re)attach
+ACTION=="add", SUBSYSTEM=="hid", HID_ID=="0018:000015D9:000000A3", RUN+="/usr/local/sbin/kbd-backlight-udev"
