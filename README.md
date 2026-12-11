@@ -34,6 +34,7 @@ driver's own formula.
 ```sh
 sudo install -m 755 kbd-backlight /usr/local/sbin/kbd-backlight
 sudo install -m 755 kbd-backlight-sync /usr/local/sbin/kbd-backlight-sync
+sudo install -m 755 kbd-backlight-udev /usr/local/sbin/kbd-backlight-udev
 sudo install -m 644 kbd-backlight-sync.conf /etc/kbd-backlight-sync.conf
 sudo install -m 644 kbd-backlight-sync.service /etc/systemd/user/
 sudo install -m 644 90-kbd-backlight.rules /etc/udev/rules.d/

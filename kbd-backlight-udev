@@ -1,0 +1,13 @@
+#!/bin/sh
+# Restore the saved keyboard backlight when the keyboard (re)attaches.
+# The i2c device may lag behind the HID device by a moment, so retry briefly.
+[ -r /etc/kbd-backlight ] || exit 0
+value=$(cat /etc/kbd-backlight 2>/dev/null) || exit 0
+case "$value" in
+    ''|*[!0-9]*) exit 0 ;;
+esac
+for _ in 1 2 3 4 5; do
+    /usr/local/sbin/kbd-backlight "$value" >/dev/null 2>&1 && exit 0
+    sleep 0.2
+done
+exit 0
