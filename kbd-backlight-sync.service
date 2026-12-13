@@ -1,5 +1,10 @@
 [Unit]
 Description=Xiaomi keyboard backlight follows screen brightness
+# The GDM greeter is a transient user without a passwd entry; running this
+# service there makes its sudo journalctl call log
+# "pam_succeed_if(sudo:session): error retrieving information about user <uid>"
+# on every boot, and there is no keyboard backlight to synchronize anyway.
+ConditionUser=!gdm-greeter
 After=graphical-session.target
 
 [Service]
